@@ -3,6 +3,7 @@
 #include <QRegularExpression>
 #include <QString>
 #include <QtTest>
+
 #include <QtWebSockets/QWebSocket>
 #include <QtWebSockets/QWebSocketHandshakeOptions>
 #include <QtWebSockets/QWebSocketCorsAuthenticator>
@@ -22,6 +23,7 @@
 
 #include <QtTest/private/qtesthelpers_p.h>
 
+#include <memory>
 #include <utility>
 
 QT_USE_NAMESPACE
@@ -166,6 +168,15 @@ private Q_SLOTS:
     void hostHeaderFromNetworkRequest();
     void customHeader();
     void splitUtf8Sequence();
+    void fragmentedServerHandshake_data();
+    void fragmentedServerHandshake();
+    void oversizedServerHandshake_data();
+    void oversizedServerHandshake();
+    void handshakeAbortedThenReopened_data();
+    void handshakeAbortedThenReopened();
+    void handshakeFollowedByFrame();
+    void reopenDoesNotReuseAuthenticator();
+    void reopenDoesNotSkipResponseBytes();
 };
 
 tst_QWebSocket::tst_QWebSocket()
@@ -1567,6 +1578,378 @@ void tst_QWebSocket::splitUtf8Sequence()
     QTRY_COMPARE(messageReceivedSpy.size(), 1);
     QTRY_COMPARE(errorOccurredSpy.size(), 0);
     QCOMPARE(messageReceivedSpy.at(0).at(0).toString(), payload);
+}
+
+// Reads one complete request header off the socket and returns it.
+static QByteArray readRequestHeader(QTcpSocket *serverSocket)
+{
+    // Spin the event loop rather than blocking on the socket: the client lives in this
+    // same thread, and would never get to send its request.
+    QSignalSpy readyReadSpy(serverSocket, &QTcpSocket::readyRead);
+    QByteArray data;
+    while (!data.contains("\r\n\r\n")) {
+        if (serverSocket->bytesAvailable() == 0 && !readyReadSpy.wait(5000))
+            return {};
+        data.append(serverSocket->readAll());
+    }
+    return data;
+}
+
+// Reads the client's request off the socket and returns the matching 101 response.
+static QByteArray upgradeResponseFor(QTcpSocket *serverSocket)
+{
+    const QByteArray data = readRequestHeader(serverSocket);
+    if (data.isEmpty())
+        return {};
+
+    const auto view = QLatin1String(data);
+    const auto keyHeader = QLatin1String("Sec-WebSocket-Key:");
+    const qsizetype keyStart = view.indexOf(keyHeader, 0, Qt::CaseInsensitive);
+    if (keyStart == -1)
+        return {};
+    const qsizetype valueStart = keyStart + keyHeader.size();
+    const qsizetype valueEnd = view.indexOf(QLatin1String("\r\n"), valueStart);
+    if (valueEnd == -1)
+        return {};
+
+    const QLatin1String keyView = view.sliced(valueStart, valueEnd - valueStart).trimmed();
+    const QByteArray accept =
+            QByteArrayView(keyView) % "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"_ba;
+    return "HTTP/1.1 101 Switching Protocols\r\n"
+           "Upgrade: websocket\r\n"
+           "Connection: Upgrade\r\n"
+           "Sec-WebSocket-Accept: "_ba
+         % QCryptographicHash::hash(accept, QCryptographicHash::Sha1).toBase64()
+         % "\r\n\r\n"_ba;
+}
+
+void tst_QWebSocket::fragmentedServerHandshake_data()
+{
+    // Bytes withheld from the bulk write, so the terminator is split at each offset.
+    QTest::addColumn<int>("withheldTail");
+
+    QTest::newRow("one byte at a time") << 0;
+    for (int i = 1; i < 4; ++i)
+        QTest::addRow("terminator split %d", i) << i;
+}
+
+void tst_QWebSocket::fragmentedServerHandshake()
+{
+    QFETCH(const int, withheldTail);
+
+    QTcpServer tcpServer;
+    QVERIFY(tcpServer.listen(QHostAddress::LocalHost));
+
+    QWebSocket socket;
+    QSignalSpy connectedSpy(&socket, &QWebSocket::connected);
+    QSignalSpy errorSpy(&socket, &QWebSocket::errorOccurred);
+    socket.open(QUrl("ws://127.0.0.1:%1"_L1.arg(QString::number(tcpServer.serverPort()))));
+
+    QTRY_VERIFY(tcpServer.hasPendingConnections());
+    QTcpSocket *serverSocket = tcpServer.nextPendingConnection();
+    QVERIFY(serverSocket);
+
+    const QByteArray response = upgradeResponseFor(serverSocket);
+    QVERIFY(!response.isEmpty());
+
+    // The client must not consider itself connected until the terminator arrives,
+    // wherever the write boundaries fall.
+    qsizetype sent = 0;
+    while (sent < response.size()) {
+        qsizetype size = 1; // one byte at a time
+        if (withheldTail != 0)
+            size = sent ? withheldTail : response.size() - withheldTail;
+        if (sent + size == response.size()) {
+            // Everything but the tail has been delivered. Running the event loop
+            // must not produce a connection, neither now nor earlier.
+            QVERIFY(!connectedSpy.wait(100));
+            QCOMPARE(connectedSpy.size(), 0);
+        }
+        QCOMPARE(serverSocket->write(response.constData() + sent, size), size);
+        while (serverSocket->bytesToWrite())
+            QVERIFY(serverSocket->waitForBytesWritten());
+        sent += size;
+    }
+
+    QTRY_COMPARE(connectedSpy.size(), 1);
+    QCOMPARE(errorSpy.size(), 0);
+}
+
+void tst_QWebSocket::oversizedServerHandshake_data()
+{
+    QTest::addColumn<bool>("complete");
+
+    QTest::newRow("no terminator") << false;
+    // A response whose headers are complete has to be rejected on size too, not
+    // parsed just because the terminator was already there to be found.
+    QTest::newRow("complete headers") << true;
+}
+
+void tst_QWebSocket::oversizedServerHandshake()
+{
+    QFETCH(const bool, complete);
+
+    QTcpServer tcpServer;
+    QVERIFY(tcpServer.listen(QHostAddress::LocalHost));
+
+    QWebSocket socket;
+    QSignalSpy connectedSpy(&socket, &QWebSocket::connected);
+    QSignalSpy errorSpy(&socket, &QWebSocket::errorOccurred);
+    socket.open(QUrl("ws://127.0.0.1:%1"_L1.arg(QString::number(tcpServer.serverPort()))));
+
+    QTRY_VERIFY(tcpServer.hasPendingConnections());
+    QTcpSocket *serverSocket = tcpServer.nextPendingConnection();
+    QVERIFY(serverSocket);
+    QVERIFY(!upgradeResponseFor(serverSocket).isEmpty()); // consume the request
+
+    // Answer with a response padded to exactly the header ceiling of 100 lines of
+    // 8 KiB plus the terminator. The limit itself has to be refused.
+    constexpr qsizetype limit = 100 * 8 * 1024 + 4;
+    constexpr qsizetype terminatorSize = 4;
+
+    QByteArray response = "HTTP/1.1 101 Switching Protocols\r\nX-Padding: ";
+    const qsizetype paddingSize = limit - response.size() - (complete ? terminatorSize : 0);
+    response += QByteArray(paddingSize, 'x');
+    if (complete)
+        response += "\r\n\r\n";
+    QCOMPARE(response.size(), limit);
+    QCOMPARE(serverSocket->write(response), response.size());
+
+    QTRY_COMPARE(errorSpy.size(), 1);
+    QCOMPARE(errorSpy.first().first().value<QAbstractSocket::SocketError>(),
+             QAbstractSocket::ConnectionRefusedError);
+    QCOMPARE(socket.errorString(), "Header is too large."_L1);
+    QCOMPARE(socket.closeCode(), QWebSocketProtocol::CloseCodeTooMuchData);
+    QCOMPARE(connectedSpy.size(), 0);
+    // The client has to hang up rather than keep buffering the response.
+    QTRY_COMPARE(serverSocket->state(), QAbstractSocket::UnconnectedState);
+}
+
+void tst_QWebSocket::handshakeAbortedThenReopened_data()
+{
+    QTest::addColumn<QByteArray>("partialResponse");
+
+    // Without a newline the client cannot start parsing, so nothing is retained.
+    QTest::newRow("no complete line") << QByteArray("HTTP/1.1 101");
+    // With one complete line the client starts accumulating, and whatever it kept
+    // must not leak into the next connection.
+    QTest::newRow("one complete line")
+            << QByteArray("HTTP/1.1 101 Switching Protocols\r\nUpgrade: web");
+}
+
+void tst_QWebSocket::handshakeAbortedThenReopened()
+{
+    QFETCH(const QByteArray, partialResponse);
+
+    QTcpServer tcpServer;
+    QVERIFY(tcpServer.listen(QHostAddress::LocalHost));
+    const QUrl url("ws://127.0.0.1:%1"_L1.arg(QString::number(tcpServer.serverPort())));
+
+    QWebSocket socket;
+    QSignalSpy connectedSpy(&socket, &QWebSocket::connected);
+
+    // First attempt: the server answers with only part of the response, then hangs up.
+    socket.open(url);
+    QTRY_VERIFY(tcpServer.hasPendingConnections());
+    {
+        const std::unique_ptr<QTcpSocket> serverSocket(tcpServer.nextPendingConnection());
+        QVERIFY(serverSocket);
+        QVERIFY(!upgradeResponseFor(serverSocket.get()).isEmpty());
+        QCOMPARE(serverSocket->write(partialResponse), partialResponse.size());
+        while (serverSocket->bytesToWrite())
+            QVERIFY(serverSocket->waitForBytesWritten());
+        serverSocket->disconnectFromHost();
+    }
+    QTRY_COMPARE(socket.state(), QAbstractSocket::UnconnectedState);
+    QCOMPARE(connectedSpy.size(), 0);
+
+    // Second attempt on the same QWebSocket: the abandoned partial response must not
+    // be carried over and prepended to this one.
+    socket.open(url);
+    QTRY_VERIFY(tcpServer.hasPendingConnections());
+    const std::unique_ptr<QTcpSocket> serverSocket(tcpServer.nextPendingConnection());
+    QVERIFY(serverSocket);
+    const QByteArray response = upgradeResponseFor(serverSocket.get());
+    QVERIFY(!response.isEmpty());
+    QCOMPARE(serverSocket->write(response), response.size());
+
+    QTRY_COMPARE(connectedSpy.size(), 1);
+}
+
+void tst_QWebSocket::handshakeFollowedByFrame()
+{
+    QTcpServer tcpServer;
+    QVERIFY(tcpServer.listen(QHostAddress::LocalHost));
+
+    QWebSocket socket;
+    QSignalSpy connectedSpy(&socket, &QWebSocket::connected);
+    QSignalSpy errorSpy(&socket, &QWebSocket::errorOccurred);
+    socket.open(QUrl("ws://127.0.0.1:%1"_L1.arg(QString::number(tcpServer.serverPort()))));
+
+    QTRY_VERIFY(tcpServer.hasPendingConnections());
+    const std::unique_ptr<QTcpSocket> serverSocket(tcpServer.nextPendingConnection());
+    QVERIFY(serverSocket);
+
+    const QByteArray response = upgradeResponseFor(serverSocket.get());
+    QVERIFY(!response.isEmpty());
+
+    // Start an unmasked text frame in the same write as the response, so reading the
+    // response must not consume the frame bytes that follow the terminator. The frame
+    // is left one byte short until the message spy exists, so it cannot be missed.
+    const QByteArray partialFrame = QByteArray::fromHex("810268");
+    QCOMPARE(serverSocket->write(response + partialFrame), response.size() + partialFrame.size());
+
+    QTRY_COMPARE(connectedSpy.size(), 1);
+    QSignalSpy messageSpy(&socket, &QWebSocket::textMessageReceived);
+    QCOMPARE(serverSocket->write(QByteArray::fromHex("69")), 1);
+
+    QTRY_COMPARE(messageSpy.size(), 1);
+    QCOMPARE(messageSpy.first().first().toString(), "hi"_L1);
+    QCOMPARE(errorSpy.size(), 0);
+}
+
+// Answers a handshake request with a 401 Basic challenge under the given realm, and
+// returns the request that was answered.
+static QByteArray answerWithAuthChallenge(QTcpSocket *serverSocket, QByteArrayView realm,
+                                          QByteArrayView extraHeaders = {})
+{
+    const QByteArray request = readRequestHeader(serverSocket);
+    if (request.isEmpty())
+        return {};
+
+    QByteArray response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=";
+    response.append(realm);
+    response.append("\r\n");
+    response.append(extraHeaders);
+    response.append("\r\n");
+    if (serverSocket->write(response) != response.size())
+        return {};
+    return request;
+}
+
+// The decoded "user:password" a request offers, so a failure names the credential that
+// was actually sent rather than its base64.
+static QByteArray basicCredentialIn(QByteArrayView request)
+{
+    const QLatin1StringView value = AuthServer::getHeaderValue("Authorization"_L1, request);
+    if (!value.startsWith("Basic "_L1))
+        return {};
+    return QByteArray::fromBase64(QByteArrayView(value.sliced(6)).toByteArray());
+}
+
+// A QWebSocket reused for a second connection must not carry the first connection's
+// QAuthenticator with it: the credential the application produced for one host is not
+// the credential it would produce for another, and it must be asked again.
+void tst_QWebSocket::reopenDoesNotReuseAuthenticator()
+{
+    QTcpServer hostA;
+    QVERIFY(hostA.listen(QHostAddress::LocalHost));
+    QTcpServer hostB;
+    QVERIFY(hostB.listen(QHostAddress::LocalHost));
+
+    const QUrl urlA("ws://127.0.0.1:%1"_L1.arg(QString::number(hostA.serverPort())));
+    const QUrl urlB("ws://127.0.0.1:%1"_L1.arg(QString::number(hostB.serverPort())));
+
+    // A per-host secret, as any real credential store would return.
+    const QStringList secrets = { u"secret-for-host-a"_s, u"secret-for-host-b"_s };
+    int authRequests = 0;
+
+    QWebSocket socket;
+    connect(&socket, &QWebSocket::authenticationRequired, &socket,
+            [&](QAuthenticator *authenticator) {
+                authenticator->setUser(u"user"_s);
+                authenticator->setPassword(secrets.value(authRequests, u"unexpected"_s));
+                ++authRequests;
+            });
+
+    // First connection: host A challenges, the application supplies host A's secret,
+    // and the client resends authenticated. All of this is correct.
+    socket.open(urlA);
+    QTRY_VERIFY(hostA.hasPendingConnections());
+    {
+        const std::unique_ptr<QTcpSocket> serverSocket(hostA.nextPendingConnection());
+        QVERIFY(serverSocket);
+        QVERIFY(!answerWithAuthChallenge(serverSocket.get(), "host-a").isEmpty());
+
+        const QByteArray authenticated = readRequestHeader(serverSocket.get());
+        QVERIFY(!authenticated.isEmpty());
+        QCOMPARE(authRequests, 1);
+        QCOMPARE(basicCredentialIn(authenticated), "user:secret-for-host-a");
+
+        // Host A goes away before the exchange completes, leaving the authenticator
+        // holding host A's credentials.
+        serverSocket->disconnectFromHost();
+    }
+    QTRY_COMPARE(socket.state(), QAbstractSocket::UnconnectedState);
+
+    // Second connection, same QWebSocket, different host and different realm.
+    socket.open(urlB);
+    QTRY_VERIFY(hostB.hasPendingConnections());
+    const std::unique_ptr<QTcpSocket> serverSocket(hostB.nextPendingConnection());
+    QVERIFY(serverSocket);
+
+    const QByteArray opening = answerWithAuthChallenge(serverSocket.get(), "host-b");
+    QVERIFY(!opening.isEmpty());
+    // Nothing has challenged us yet, so the opening request carries no credential.
+    QCOMPARE(basicCredentialIn(opening), QByteArray());
+
+    // Host B's challenge must reach the application before any credential reaches
+    // host B. Without that, the carried-over authenticator answers on its own and
+    // host B is handed the secret that was only ever meant for host A.
+    const QByteArray answered = readRequestHeader(serverSocket.get());
+    QVERIFY(!answered.isEmpty());
+    QCOMPARE(basicCredentialIn(answered), "user:secret-for-host-b");
+    QCOMPARE(authRequests, 2);
+}
+
+// A QWebSocket reused for a second connection must not carry the first connection's
+// pending body-skip count with it, or it eats the front of the next server's response.
+void tst_QWebSocket::reopenDoesNotSkipResponseBytes()
+{
+    QTcpServer hostA;
+    QVERIFY(hostA.listen(QHostAddress::LocalHost));
+    QTcpServer hostB;
+    QVERIFY(hostB.listen(QHostAddress::LocalHost));
+
+    const QUrl urlA("ws://127.0.0.1:%1"_L1.arg(QString::number(hostA.serverPort())));
+    const QUrl urlB("ws://127.0.0.1:%1"_L1.arg(QString::number(hostB.serverPort())));
+
+    QWebSocket socket;
+    connect(&socket, &QWebSocket::authenticationRequired, &socket,
+            [](QAuthenticator *authenticator) {
+                authenticator->setUser(u"user"_s);
+                authenticator->setPassword(u"password"_s);
+            });
+
+    // First connection: host A announces a 4 KiB error body with its challenge but
+    // never sends it, so the client is still waiting to skip those bytes.
+    socket.open(urlA);
+    QTRY_VERIFY(hostA.hasPendingConnections());
+    {
+        const std::unique_ptr<QTcpSocket> serverSocket(hostA.nextPendingConnection());
+        QVERIFY(serverSocket);
+        QVERIFY(!answerWithAuthChallenge(serverSocket.get(), "host-a",
+                                         "Content-Length: 4096\r\n").isEmpty());
+        QVERIFY(!readRequestHeader(serverSocket.get()).isEmpty()); // the resend
+        serverSocket->disconnectFromHost();
+    }
+    QTRY_COMPARE(socket.state(), QAbstractSocket::UnconnectedState);
+
+    // Second connection, same QWebSocket: a well-behaved server completes a clean
+    // handshake, which has to be parsed from its very first byte.
+    QSignalSpy connectedSpy(&socket, &QWebSocket::connected);
+    QSignalSpy errorSpy(&socket, &QWebSocket::errorOccurred);
+    socket.open(urlB);
+    QTRY_VERIFY(hostB.hasPendingConnections());
+    const std::unique_ptr<QTcpSocket> serverSocket(hostB.nextPendingConnection());
+    QVERIFY(serverSocket);
+
+    const QByteArray response = upgradeResponseFor(serverSocket.get());
+    QVERIFY(!response.isEmpty());
+    QCOMPARE(serverSocket->write(response), response.size());
+
+    QTRY_COMPARE(connectedSpy.size(), 1);
+    QCOMPARE(errorSpy.size(), 0);
 }
 
 QTEST_MAIN(tst_QWebSocket)
